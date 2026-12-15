@@ -1,0 +1,32 @@
+server:
+  port: ${PORT:9004}
+  shutdown: graceful
+
+spring:
+  application:
+    name: coaching-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/coaching}
+    username: ${DB_USER:coaching}
+    password: ${DB_PASSWORD:coaching_dev}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema
+  mvc:
+    problemdetails:
+      enabled: true
+
+kochini:
+  security:
+    jwks-uri: ${JWKS_URI:http://localhost:9001/.well-known/jwks.json}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true

@@ -1,0 +1,37 @@
+server:
+  port: ${PORT:9003}
+  shutdown: graceful
+
+spring:
+  application:
+    name: nutrition-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/nutrition}
+    username: ${DB_USER:nutrition}
+    password: ${DB_PASSWORD:nutrition_dev}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema
+  mvc:
+    problemdetails:
+      enabled: true
+
+kochini:
+  security:
+    jwks-uri: ${JWKS_URI:http://localhost:9001/.well-known/jwks.json}
+  off:
+    enabled: ${OFF_ENABLED:true}
+    user-agent: ${OFF_USER_AGENT:KochiniFitness/0.1 (student project)}
+    live-search: ${OFF_LIVE_SEARCH:true}
+    import-on-startup: ${OFF_IMPORT_ON_STARTUP:false}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true

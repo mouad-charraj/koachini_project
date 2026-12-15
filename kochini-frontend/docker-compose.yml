@@ -1,0 +1,23 @@
+# Local run of the frontend container, with the same hardening as production.
+#   docker compose up --build   →  http://localhost:8080
+# The full stack (PostgreSQL, API gateway, services and this client) is in ../kochini-backend/docker-compose.yml.
+services:
+  frontend:
+    build:
+      context: .
+      args:
+        APP_VERSION: local
+    image: medaxo/kochini-frontend:local
+    ports:
+      - "8080:8080"
+    environment:
+      # Where the browser sends API calls. A path (/api) means same origin, behind a reverse proxy.
+      API_URL: http://localhost:8081/api
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

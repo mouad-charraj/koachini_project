@@ -1,0 +1,171 @@
+# KOCHINI backend - CI/CD (Azure DevOps). GitHub twin: .github/workflows/ci-cd.yml (same ci/*.sh scripts).
+#
+# Branch flow:  feature/*  --PR-->  dev  --PR-->  test  --PR-->  main
+#   PR build        CI only (stages CI + Image in "check" mode). Nothing is pushed.
+#   push to dev     CI + build images + push + deploy DEV  (commit in fitapp-gitops, Argo CD syncs)
+#   push to test    reuse the dev images (same source tree), rescan, deploy TEST
+#                   -> the kochini-e2e-tests pipeline is triggered by this run (pipeline resource trigger)
+#   push to main    reuse the same images, rescan, deploy PROD after approval (environment fitapp-prod)
+#
+# One-time setup in Azure DevOps (Project settings / Pipelines):
+#   Service connection (Docker Registry)  name: fitapp-registry   -> ghcr.io (user + PAT write:packages)
+#                                                                    or your ACR (then change REGISTRY)
+#   Variable group  fitapp-ci:  REGISTRY      ghcr.io/<owner>   (or <acr>.azurecr.io)
+#                               GITOPS_REPO   https://github.com/<owner>/fitapp-gitops.git
+#                               GITOPS_TOKEN  PAT allowed to push to fitapp-gitops   (mark as secret)
+#   Environments: fitapp-dev, fitapp-test, fitapp-prod (prod: Approvals and checks > Approvals)
+#   Pull requests: a GitHub repo uses the "pr:" block below. An Azure Repos repo ignores it:
+#                  add Branch policies > Build validation on dev, test and main instead.
+
+trigger:
+  branches:
+    include: [dev, test, main]
+
+pr:
+  branches:
+    include: [dev, test, main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: fitapp-ci
+  - name: REPORTS_DIR
+    value: reports
+  - name: registryServiceConnection     # must be known at compile time (task input)
+    value: fitapp-registry
+  - name: SERVICES
+    value: api-gateway identity-service training-service nutrition-service coaching-service
+  - name: BRANCH
+    value: $(Build.SourceBranchName)
+  # dev -> dev, test -> test, main -> prod. Anything else (PRs, other branches) only runs CI.
+  - ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+      - name: deployEnv
+        value: prod
+  - ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/test') }}:
+      - name: deployEnv
+        value: test
+  - ${{ else }}:
+      - name: deployEnv
+        value: dev
+  - ${{ if and(ne(variables['Build.Reason'], 'PullRequest'), in(variables['Build.SourceBranch'], 'refs/heads/dev', 'refs/heads/test', 'refs/heads/main')) }}:
+      - name: MODE
+        value: publish
+  - ${{ else }}:
+      - name: MODE
+        value: check
+
+stages:
+  # ================================================================= CI
+  - stage: CI
+    displayName: CI (security + tests)
+    jobs:
+      - job: Secrets
+        displayName: Secret scan (gitleaks)
+        steps:
+          - checkout: self
+            fetchDepth: 0                      # whole history
+          - bash: bash ci/scan-secrets.sh
+          - publish: reports
+            artifact: CodeAnalysisLogs-gitleaks   # SARIF: visible with the "SARIF SAST Scans Tab" extension
+            condition: always()
+
+      - job: SAST
+        displayName: SAST (Semgrep)
+        steps:
+          - bash: bash ci/sast.sh p/default p/java
+          - publish: reports
+            artifact: CodeAnalysisLogs-semgrep
+            condition: always()
+
+      - job: SCA
+        displayName: Dependencies (Trivy)
+        steps:
+          - bash: bash ci/sca.sh
+          - publish: reports
+            artifact: CodeAnalysisLogs-trivy-deps
+            condition: always()
+
+      - job: UnitTests
+        displayName: Unit tests + coverage
+        steps:
+          - bash: |
+              export JAVA_HOME="$JAVA_HOME_21_X64"
+              ./mvnw -B -ntp verify
+            displayName: Build and test (all modules)
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/target/surefire-reports/TEST-*.xml'
+          - task: PublishCodeCoverageResults@2
+            condition: always()
+            inputs:
+              summaryFileLocation: '**/target/site/jacoco/jacoco.xml'
+
+      - job: Smoke
+        displayName: Integration (compose smoke test)
+        dependsOn: UnitTests
+        condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/dev')))
+        steps:
+          - bash: bash ci/compose-smoke.sh
+          - publish: reports/compose.log
+            artifact: compose-logs
+            condition: always()
+
+  # ================================================================= Images
+  - stage: Image
+    displayName: Images (build or promote, scan, push)
+    dependsOn: CI
+    jobs:
+      - job: Image
+        displayName: Image
+        strategy:
+          matrix:
+            api_gateway:       { service: api-gateway }
+            identity_service:  { service: identity-service }
+            training_service:  { service: training-service }
+            nutrition_service: { service: nutrition-service }
+            coaching_service:  { service: coaching-service }
+        steps:
+          - task: Docker@2
+            displayName: Registry login
+            condition: eq(variables.MODE, 'publish')
+            inputs:
+              command: login
+              containerRegistry: $(registryServiceConnection)
+          - bash: bash ci/image.sh "$(REGISTRY)/kochini-$(service)" 10001 --build-arg SERVICE=$(service)
+            displayName: Build or promote, scan, push
+          - publish: reports
+            artifact: image-$(service)
+            condition: always()
+
+  # ================================================================= CD (GitOps)
+  - stage: Deploy
+    displayName: Deploy to ${{ variables.deployEnv }} (GitOps)
+    dependsOn: Image
+    condition: and(succeeded(), eq(variables.MODE, 'publish'))
+    jobs:
+      - deployment: GitOps
+        displayName: Update fitapp-gitops
+        environment: fitapp-${{ variables.deployEnv }}   # approvals for prod are configured on this environment
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self                         # deployment jobs do not check out by default
+                - download: current
+                  patterns: 'image-*/*.version'
+                - bash: |
+                    mkdir -p reports
+                    cp "$(Pipeline.Workspace)"/image-*/*.version reports/
+                    args=()
+                    for svc in $(SERVICES); do
+                      args+=("$svc=$(REGISTRY)/kochini-$svc:$(cat "reports/kochini-$svc.version")")
+                    done
+                    bash ci/update-gitops.sh "$(deployEnv)" "${args[@]}"
+                  displayName: Write new image tags (Argo CD deploys them)
+                  env:
+                    GITOPS_TOKEN: $(GITOPS_TOKEN)        # secret variables must be mapped explicitly
+                    SOURCE_REPO: $(Build.Repository.Name)
+                    SOURCE_SHA: $(Build.SourceVersion)

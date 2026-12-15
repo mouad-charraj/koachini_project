@@ -1,0 +1,208 @@
+# KOCHINI backend - CI/CD (GitHub Actions). Azure DevOps twin: azure-pipelines.yml (same ci/*.sh scripts).
+#
+# Branch flow:  feature/*  --PR-->  dev  --PR-->  test  --PR-->  main
+#   pull request (to dev/test/main)  CI only: secrets, SAST, SCA, unit tests, compose smoke test,
+#                                    image build + scan. Nothing is pushed. Make these required checks.
+#   push to dev   (PR merged)        CI + build images, push them, deploy to DEV   (GitOps commit)
+#   push to test  (PR dev->test)     reuse the dev images (same source tree), rescan, deploy to TEST,
+#                                    then start the automated tests (kochini-e2e-tests)
+#   push to main  (PR test->main)    reuse the same images, rescan, deploy to PROD after approval
+#                                    (environment "prod" with required reviewers)
+# CD = Argo CD: this pipeline never touches the cluster, it only changes envs/<env>/... in fitapp-gitops.
+#
+# Repository settings (Settings > Secrets and variables > Actions):
+#   variables  GITOPS_REPO   https://github.com/<owner>/fitapp-gitops.git
+#              E2E_REPO      <owner>/kochini-e2e-tests                    (optional)
+#   secrets    GITOPS_TOKEN        fine-grained PAT: Contents read/write on fitapp-gitops
+#              E2E_DISPATCH_TOKEN  fine-grained PAT: Contents read/write on kochini-e2e-tests (optional)
+# Environments (Settings > Environments): dev, test, prod (prod: required reviewers + only branch main).
+
+name: ci-cd
+
+on:
+  pull_request:
+    branches: [dev, test, main]
+  push:
+    branches: [dev, test, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # never cancel a deployment halfway
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "21"
+  REPORTS_DIR: reports
+  SERVICES: api-gateway identity-service training-service nutrition-service coaching-service
+
+jobs:
+  # ---------------------------------------------------------------- CI: security + quality
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }          # whole history: a secret removed later is still leaked
+      - run: bash ci/scan-secrets.sh
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/gitleaks.sarif') != ''
+        continue-on-error: true           # Security tab needs a public repo or GitHub Advanced Security
+        with: { sarif_file: reports/gitleaks.sarif, category: gitleaks }
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/sast.sh p/default p/java
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/semgrep.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/semgrep.sarif, category: semgrep }
+
+  sca:
+    name: Dependencies (Trivy)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/sca.sh
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/trivy-deps.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/trivy-deps.sarif, category: trivy-deps }
+
+  test:
+    name: Unit tests + coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "${{ env.JAVA_VERSION }}", cache: maven }
+      - name: Build and test (all modules)
+        run: ./mvnw -B -ntp verify
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob, os, xml.etree.ElementTree as ET
+          rows = ["### Unit tests", "| Module | Tests | Failures | Errors | Skipped |", "|---|---|---|---|---|"]
+          for module in sorted({p.split("/")[0] for p in glob.glob("*/target/surefire-reports/TEST-*.xml")}):
+              t = f = e = s = 0
+              for path in glob.glob(f"{module}/target/surefire-reports/TEST-*.xml"):
+                  r = ET.parse(path).getroot()
+                  t += int(r.get("tests", 0)); f += int(r.get("failures", 0)); e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))
+              rows.append(f"| {module} | {t} | {f} | {e} | {s} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write("\n".join(rows) + "\n")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            */target/surefire-reports
+            */target/site/jacoco
+          retention-days: 14
+
+  smoke:
+    name: Integration (compose smoke test)
+    needs: test
+    # Before anything reaches dev. test/main get the exact same code, so it is not repeated there.
+    if: github.event_name != 'push' || github.ref_name == 'dev'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/compose-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: compose-logs, path: reports/compose.log, retention-days: 7 }
+
+  # ---------------------------------------------------------------- images
+  image:
+    name: Image ${{ matrix.service }}
+    needs: [secrets, sast, sca, test]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api-gateway, identity-service, training-service, nutrition-service, coaching-service]
+    permissions:
+      contents: read
+      packages: write          # push to GitHub Container Registry with GITHUB_TOKEN (no stored password)
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Registry name (GHCR needs lowercase)
+        run: echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build or promote, scan, push
+        env:
+          MODE: ${{ github.event_name == 'push' && 'publish' || 'check' }}
+          BRANCH: ${{ github.ref_name }}
+        run: bash ci/image.sh "$REGISTRY/kochini-${{ matrix.service }}" 10001 --build-arg SERVICE=${{ matrix.service }}
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles(format('reports/trivy-kochini-{0}.sarif', matrix.service)) != ''
+        continue-on-error: true
+        with:
+          sarif_file: reports/trivy-kochini-${{ matrix.service }}.sarif
+          category: trivy-${{ matrix.service }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-${{ matrix.service }}
+          path: |
+            reports/*.version
+            reports/sbom-*.json
+          retention-days: 30
+
+  # ---------------------------------------------------------------- CD (GitOps)
+  deploy:
+    name: Deploy to ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    needs: [image, smoke]
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.image.result == 'success' &&
+      (needs.smoke.result == 'success' || needs.smoke.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    env:
+      DEPLOY_ENV: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: image-*, path: reports, merge-multiple: true }
+      - name: Update fitapp-gitops (Argo CD deploys it)
+        env:
+          GITOPS_REPO: ${{ vars.GITOPS_REPO }}
+          GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          REGISTRY="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          args=()
+          for svc in $SERVICES; do
+            args+=("$svc=$REGISTRY/kochini-$svc:$(cat "reports/kochini-$svc.version")")
+          done
+          bash ci/update-gitops.sh "$DEPLOY_ENV" "${args[@]}"
+          { echo "### Deployed to $DEPLOY_ENV (via GitOps)"; printf -- '- `%s`\n' "${args[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Start the automated tests on TEST
+        if: env.DEPLOY_ENV == 'test' && vars.E2E_REPO != ''
+        env:
+          GH_TOKEN: ${{ secrets.E2E_DISPATCH_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::warning::E2E_DISPATCH_TOKEN not set: automated tests not started"; exit 0; }
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+                --arg version "$(cat reports/kochini-api-gateway.version)" \
+            '{event_type: "deployed", client_payload: {env: "test", source_repo: $repo, source_sha: $sha, version: $version}}' \
+          | gh api "repos/${{ vars.E2E_REPO }}/dispatches" --input -

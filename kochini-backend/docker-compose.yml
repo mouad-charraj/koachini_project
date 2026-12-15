@@ -1,0 +1,144 @@
+# Full KOCHINI stack: PostgreSQL, the five backend services and the web client.
+#   cp .env.example .env      # then edit the passwords
+#   docker compose up --build
+#   web client  http://localhost:8080
+#   API         http://localhost:8081/api   (gateway, the only backend port published)
+# The web client is built from ../kochini-frontend.
+
+x-service: &service
+  build: &build
+    context: .
+    args:
+      APP_VERSION: local
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+  networks: [backend]
+
+x-db-service: &db-service
+  <<: *service
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:17.12-alpine3.23
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?set IDENTITY_DB_PASSWORD in .env}
+      TRAINING_DB_PASSWORD: ${TRAINING_DB_PASSWORD:?set TRAINING_DB_PASSWORD in .env}
+      NUTRITION_DB_PASSWORD: ${NUTRITION_DB_PASSWORD:?set NUTRITION_DB_PASSWORD in .env}
+      COACHING_DB_PASSWORD: ${COACHING_DB_PASSWORD:?set COACHING_DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres && psql -U postgres -tAc \"select 1 from pg_database where datname='coaching'\" | grep -q 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks: [backend]
+
+  identity-service:
+    <<: *db-service
+    build: { <<: *build, args: { SERVICE: identity-service, APP_VERSION: local } }
+    image: kochini-identity-service:local
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/identity
+      DB_USER: identity
+      DB_PASSWORD: ${IDENTITY_DB_PASSWORD}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+
+  training-service:
+    <<: *db-service
+    build: { <<: *build, args: { SERVICE: training-service, APP_VERSION: local } }
+    image: kochini-training-service:local
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/training
+      DB_USER: training
+      DB_PASSWORD: ${TRAINING_DB_PASSWORD}
+      JWKS_URI: http://identity-service:8080/.well-known/jwks.json
+
+  nutrition-service:
+    <<: *db-service
+    build: { <<: *build, args: { SERVICE: nutrition-service, APP_VERSION: local } }
+    image: kochini-nutrition-service:local
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/nutrition
+      DB_USER: nutrition
+      DB_PASSWORD: ${NUTRITION_DB_PASSWORD}
+      JWKS_URI: http://identity-service:8080/.well-known/jwks.json
+      OFF_IMPORT_ON_STARTUP: ${OFF_IMPORT_ON_STARTUP:-false}
+      OFF_ENABLED: ${OFF_ENABLED:-true}
+    networks: [backend, internet]   # the only service that calls an outside API (Open Food Facts)
+
+  coaching-service:
+    <<: *db-service
+    build: { <<: *build, args: { SERVICE: coaching-service, APP_VERSION: local } }
+    image: kochini-coaching-service:local
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/coaching
+      DB_USER: coaching
+      DB_PASSWORD: ${COACHING_DB_PASSWORD}
+      JWKS_URI: http://identity-service:8080/.well-known/jwks.json
+      SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
+
+  api-gateway:
+    <<: *service
+    build: { <<: *build, args: { SERVICE: api-gateway, APP_VERSION: local } }
+    image: kochini-api-gateway:local
+    environment:
+      IDENTITY_URL: http://identity-service:8080
+      TRAINING_URL: http://training-service:8080
+      NUTRITION_URL: http://nutrition-service:8080
+      COACHING_URL: http://coaching-service:8080
+      JWKS_URI: http://identity-service:8080/.well-known/jwks.json
+      CORS_ALLOWED_ORIGINS: http://localhost:8080,http://localhost:5173
+    ports:
+      - "8081:8080"
+    depends_on:
+      identity-service: { condition: service_healthy }
+      training-service: { condition: service_started }
+      nutrition-service: { condition: service_started }
+      coaching-service: { condition: service_started }
+    networks: [backend, edge]
+
+  frontend:
+    build:
+      context: ../kochini-frontend
+      args:
+        APP_VERSION: local
+    image: kochini-frontend:local
+    ports:
+      - "8080:8080"
+    environment:
+      API_URL: http://localhost:8081/api
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - api-gateway
+    restart: unless-stopped
+    networks: [edge]
+
+networks:
+  backend:
+    internal: true   # services and database: no route to the internet
+  edge: {}           # published ports (gateway, web client)
+  internet: {}       # outbound access for nutrition-service
+
+volumes:
+  pgdata: {}

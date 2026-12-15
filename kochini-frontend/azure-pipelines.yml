@@ -1,0 +1,145 @@
+# KOCHINI frontend - CI/CD (Azure DevOps). GitHub twin: .github/workflows/ci-cd.yml (same ci/*.sh scripts).
+#
+# Branch flow:  feature/*  --PR-->  dev  --PR-->  test  --PR-->  main
+#   PR build        CI only. Nothing is pushed.
+#   push to dev     CI + build image + push + deploy DEV  (commit in fitapp-gitops, Argo CD syncs)
+#   push to test    reuse the dev image (same source tree), rescan, deploy TEST (e2e pipeline triggered)
+#   push to main    reuse the same image, rescan, deploy PROD after approval (environment fitapp-prod)
+#
+# One-time setup: same as kochini-backend (service connection fitapp-registry, variable group fitapp-ci,
+# environments fitapp-dev / fitapp-test / fitapp-prod, branch policies if the repo is in Azure Repos).
+
+trigger:
+  branches:
+    include: [dev, test, main]
+
+pr:
+  branches:
+    include: [dev, test, main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: fitapp-ci
+  - name: REPORTS_DIR
+    value: reports
+  - name: registryServiceConnection
+    value: fitapp-registry
+  - name: GITOPS_FOLDER
+    value: frontend
+  - name: BRANCH
+    value: $(Build.SourceBranchName)
+  - ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+      - name: deployEnv
+        value: prod
+  - ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/test') }}:
+      - name: deployEnv
+        value: test
+  - ${{ else }}:
+      - name: deployEnv
+        value: dev
+  - ${{ if and(ne(variables['Build.Reason'], 'PullRequest'), in(variables['Build.SourceBranch'], 'refs/heads/dev', 'refs/heads/test', 'refs/heads/main')) }}:
+      - name: MODE
+        value: publish
+  - ${{ else }}:
+      - name: MODE
+        value: check
+
+stages:
+  # ================================================================= CI
+  - stage: CI
+    displayName: CI (security + tests)
+    jobs:
+      - job: Secrets
+        displayName: Secret scan (gitleaks)
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - bash: bash ci/scan-secrets.sh
+          - publish: reports
+            artifact: CodeAnalysisLogs-gitleaks
+            condition: always()
+
+      - job: SAST
+        displayName: SAST (Semgrep)
+        steps:
+          - bash: bash ci/sast.sh p/default p/typescript p/react
+          - publish: reports
+            artifact: CodeAnalysisLogs-semgrep
+            condition: always()
+
+      - job: SCA
+        displayName: Dependencies (Trivy + npm audit)
+        steps:
+          - bash: bash ci/sca.sh
+          - bash: |
+              npm audit --omit=dev --audit-level=high
+              npm audit || true
+            displayName: npm audit
+          - publish: reports
+            artifact: CodeAnalysisLogs-trivy-deps
+            condition: always()
+
+      - job: Build
+        displayName: Typecheck, unit tests, build
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '22.x'
+          - bash: npm ci --no-fund
+          - bash: npm run typecheck
+          - bash: npx vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml
+            displayName: Unit tests (Vitest)
+          - bash: npm run build
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: reports/junit.xml
+
+  # ================================================================= Image
+  - stage: Image
+    displayName: Image (build or promote, scan, push)
+    dependsOn: CI
+    jobs:
+      - job: Image
+        steps:
+          - task: Docker@2
+            displayName: Registry login
+            condition: eq(variables.MODE, 'publish')
+            inputs:
+              command: login
+              containerRegistry: $(registryServiceConnection)
+          - bash: bash ci/image.sh "$(REGISTRY)/kochini-frontend" 101
+            displayName: Build or promote, scan, push
+          - bash: bash ci/container-smoke.sh "$(REGISTRY)/kochini-frontend:$(cat reports/kochini-frontend.version)"
+            displayName: Container smoke test (hardened run)
+          - publish: reports
+            artifact: image-frontend
+            condition: always()
+
+  # ================================================================= CD (GitOps)
+  - stage: Deploy
+    displayName: Deploy to ${{ variables.deployEnv }} (GitOps)
+    dependsOn: Image
+    condition: and(succeeded(), eq(variables.MODE, 'publish'))
+    jobs:
+      - deployment: GitOps
+        displayName: Update fitapp-gitops
+        environment: fitapp-${{ variables.deployEnv }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - download: current
+                  artifact: image-frontend
+                - bash: |
+                    IMAGE="$(REGISTRY)/kochini-frontend:$(cat "$(Pipeline.Workspace)/image-frontend/kochini-frontend.version")"
+                    bash ci/update-gitops.sh "$(deployEnv)" "$(GITOPS_FOLDER)=$IMAGE"
+                  displayName: Write new image tag (Argo CD deploys it)
+                  env:
+                    GITOPS_TOKEN: $(GITOPS_TOKEN)
+                    SOURCE_REPO: $(Build.Repository.Name)
+                    SOURCE_SHA: $(Build.SourceVersion)

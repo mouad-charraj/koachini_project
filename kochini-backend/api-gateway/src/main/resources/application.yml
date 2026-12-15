@@ -1,0 +1,52 @@
+server:
+  port: ${PORT:8081}
+  shutdown: graceful
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          default-filters:
+            - name: RequestSize
+              args:
+                maxSize: 1MB
+            - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_FIRST
+          httpclient:
+            connect-timeout: 3000
+            response-timeout: 30s
+          routes:
+            - id: identity
+              uri: ${IDENTITY_URL:http://localhost:9001}
+              predicates:
+                - Path=/api/auth/**,/api/users/**
+            - id: training
+              uri: ${TRAINING_URL:http://localhost:9002}
+              predicates:
+                - Path=/api/exercises/**,/api/workouts/**
+            - id: nutrition
+              uri: ${NUTRITION_URL:http://localhost:9003}
+              predicates:
+                - Path=/api/foods/**,/api/diary/**,/api/nutrition/**
+            - id: coaching
+              uri: ${COACHING_URL:http://localhost:9004}
+              predicates:
+                - Path=/api/coaches/**,/api/coaching-requests/**,/api/messages/**
+
+kochini:
+  security:
+    jwks-uri: ${JWKS_URI:http://localhost:9001/.well-known/jwks.json}
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:8080}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true

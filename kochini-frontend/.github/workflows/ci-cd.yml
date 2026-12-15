@@ -1,0 +1,165 @@
+# KOCHINI frontend - CI/CD (GitHub Actions). Azure DevOps twin: azure-pipelines.yml (same ci/*.sh scripts).
+#
+# Branch flow:  feature/*  --PR-->  dev  --PR-->  test  --PR-->  main
+#   pull request    CI only: secrets, SAST, SCA, typecheck, unit tests, build, image build + scan + smoke
+#   push to dev     CI + build image, push, deploy to DEV   (commit in fitapp-gitops, Argo CD syncs)
+#   push to test    reuse the dev image (same source tree), rescan, deploy to TEST, start automated tests
+#   push to main    reuse the same image, rescan, deploy to PROD after approval (environment "prod")
+#
+# Repository settings: same as kochini-backend
+#   variables GITOPS_REPO, E2E_REPO (optional)   secrets GITOPS_TOKEN, E2E_DISPATCH_TOKEN (optional)
+#   environments dev, test, prod (prod: required reviewers)
+
+name: ci-cd
+
+on:
+  pull_request:
+    branches: [dev, test, main]
+  push:
+    branches: [dev, test, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  REPORTS_DIR: reports
+  GITOPS_FOLDER: frontend          # envs/<env>/frontend/values.yaml in fitapp-gitops
+
+jobs:
+  # ---------------------------------------------------------------- CI: security + quality
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: bash ci/scan-secrets.sh
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/gitleaks.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/gitleaks.sarif, category: gitleaks }
+
+  sast:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/sast.sh p/default p/typescript p/react
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/semgrep.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/semgrep.sarif, category: semgrep }
+
+  sca:
+    name: Dependencies (Trivy + npm audit)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ci/sca.sh
+      # Blocks on high/critical advisories in packages shipped to the browser; dev-only ones are reported.
+      - name: npm audit
+        run: |
+          npm audit --omit=dev --audit-level=high
+          npm audit || true
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/trivy-deps.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/trivy-deps.sarif, category: trivy-deps }
+
+  build:
+    name: Typecheck, unit tests, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: npm }
+      - run: npm ci --no-fund
+      - run: npm run typecheck
+      - name: Unit tests (Vitest)
+        run: npx vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: reports/junit.xml
+          retention-days: 14
+
+  # ---------------------------------------------------------------- image
+  image:
+    name: Image
+    needs: [secrets, sast, sca, build]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build or promote, scan, push
+        env:
+          MODE: ${{ github.event_name == 'push' && 'publish' || 'check' }}
+          BRANCH: ${{ github.ref_name }}
+        run: bash ci/image.sh "$REGISTRY/kochini-frontend" 101
+      - name: Container smoke test (hardened run, like in Kubernetes)
+        run: bash ci/container-smoke.sh "$REGISTRY/kochini-frontend:$(cat reports/kochini-frontend.version)"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always() && hashFiles('reports/trivy-kochini-frontend.sarif') != ''
+        continue-on-error: true
+        with: { sarif_file: reports/trivy-kochini-frontend.sarif, category: trivy-image }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: image-frontend
+          path: |
+            reports/*.version
+            reports/sbom-*.json
+          retention-days: 30
+
+  # ---------------------------------------------------------------- CD (GitOps)
+  deploy:
+    name: Deploy to ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    env:
+      DEPLOY_ENV: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: image-frontend, path: reports }
+      - name: Update fitapp-gitops (Argo CD deploys it)
+        env:
+          GITOPS_REPO: ${{ vars.GITOPS_REPO }}
+          GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kochini-frontend:$(cat reports/kochini-frontend.version)"
+          bash ci/update-gitops.sh "$DEPLOY_ENV" "$GITOPS_FOLDER=$IMAGE"
+          echo "### Deployed \`$IMAGE\` to $DEPLOY_ENV (via GitOps)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Start the automated tests on TEST
+        if: env.DEPLOY_ENV == 'test' && vars.E2E_REPO != ''
+        env:
+          GH_TOKEN: ${{ secrets.E2E_DISPATCH_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::warning::E2E_DISPATCH_TOKEN not set: automated tests not started"; exit 0; }
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+                --arg version "$(cat reports/kochini-frontend.version)" \
+            '{event_type: "deployed", client_payload: {env: "test", source_repo: $repo, source_sha: $sha, version: $version}}' \
+          | gh api "repos/${{ vars.E2E_REPO }}/dispatches" --input -

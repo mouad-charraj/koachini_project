@@ -1,0 +1,4 @@
+# Local runs and CI smoke test only.
+spring:
+  flyway:
+    locations: classpath:db/migration,classpath:db/demo

@@ -1,0 +1,4 @@
+# Local runs and CI smoke test only: creates the demo accounts (password from DEMO_PASSWORD).
+kochini:
+  demo:
+    enabled: true
